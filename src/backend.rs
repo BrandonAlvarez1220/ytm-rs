@@ -3551,8 +3551,18 @@ impl Backend {
             // Age-restricted or Premium-only: only signed-in web players get it.
             Err(e) if needs_account(&e) => {
                 log::info!("{video_id} needs a signed-in player ({e:#})");
-                let session = self.api.account().ok_or_else(|| anyhow::anyhow!("sign in to play this song"))?;
-                self.signed_in(&session, video_id, want, bot_check(&e)).await
+                if let Some(session) = self.api.account() {
+                    return self.signed_in(&session, video_id, want, bot_check(&e)).await;
+                }
+                // Signed out, the bot check is about this visitor and address, not the
+                // song: iOS Producer may still play it, so it's asked before sign-in is.
+                if bot_check(&e) && !self.refused(video_id, Source::IosProducer) {
+                    match self.resolve_from(Source::IosProducer, video_id, Want::Aac).await {
+                        Ok(s) => return Ok((Source::IosProducer, s)),
+                        Err(ios) => log::info!("{video_id}: iOS Producer can't play it either ({ios:#})"),
+                    }
+                }
+                Err(anyhow::anyhow!("sign in to play this song"))
             }
             // visionOS answers the same for a video that's gone, one blocked where the
             // user is (#373), a Made for Kids song (#497), and an episode of a podcast added
@@ -3774,7 +3784,7 @@ impl Backend {
         let vd = self.api.visitor_data(false).await?;
         match innertube::hls_audio(&self.http(), video_id, &vd).await {
             Ok(s) => Ok(s),
-            Err(e) if needs_account(&e) => Err(e),
+            Err(e) if !fresh_visitor_may_help(&e) => Err(e),
             Err(e) => {
                 log::info!("visionOS player (HLS): {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
@@ -3787,7 +3797,7 @@ impl Backend {
         let vd = self.api.visitor_data(false).await?;
         match innertube::audio_stream(&self.http(), video_id, &vd, want).await {
             Ok(s) => Ok(s),
-            Err(e) if needs_account(&e) => Err(e),
+            Err(e) if !fresh_visitor_may_help(&e) => Err(e),
             Err(e) => {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
@@ -4009,6 +4019,14 @@ impl ResolvedStream {
 fn needs_account(e: &anyhow::Error) -> bool {
     let msg = e.to_string();
     msg.contains("LOGIN_REQUIRED") || msg.contains("Premium")
+}
+
+/// Whether visionOS is worth asking again with a new visitor ID. Not for a song that
+/// needs an account, which no visitor plays. The bot check is about the visitor, though:
+/// the ID is kept for a day (`ytmapi.json`), so without a new one every song would be
+/// refused until it ages out.
+fn fresh_visitor_may_help(e: &anyhow::Error) -> bool {
+    !needs_account(e) || bot_check(e)
 }
 
 fn bot_check(e: &anyhow::Error) -> bool {
@@ -4537,6 +4555,9 @@ mod resolve_tests {
         assert!(needs_account(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(!bot_check(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(bot_check(&refused("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot")));
+        assert!(fresh_visitor_may_help(&refused("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot")));
+        assert!(!fresh_visitor_may_help(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
+        assert!(fresh_visitor_may_help(&refused("ERROR", "This video is not available")));
         assert!(!needs_account(&refused("ERROR", "This video is not available")));
         // Blocked where the user is: the signed-in player gets a try too (#373).
         let region = refused("UNPLAYABLE", "The uploader has not made this video available in your country");
