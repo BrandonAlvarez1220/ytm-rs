@@ -14,6 +14,7 @@ mod colorpick;
 mod comments;
 mod related;
 mod suggested;
+mod theme_store;
 mod dev;
 mod dialogs;
 mod find;
@@ -698,6 +699,8 @@ pub struct App {
     picked_cover: Arc<std::sync::Mutex<Option<PickedCover>>>,
     /// Settings › Advanced › Export or Import: the file picked, handed over from its thread.
     settings_file: Arc<std::sync::Mutex<Option<settings_file::Picked>>>,
+    /// Themes installed from where they're shared, or from a file.
+    themes: theme_store::Themes,
     /// Preferences just imported, saved again over the ones in use as the app restarts.
     imported: Option<std::collections::BTreeMap<String, String>>,
     liked: HashSet<String>,
@@ -773,6 +776,9 @@ pub struct App {
     keep_screen_on: bool,
     high_quality: bool,
     backup_stream: bool,
+    /// Settings › Storage › Keep played songs on disk, and the size it's kept to (GB).
+    audio_cache: bool,
+    audio_cache_gb: u32,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -823,6 +829,9 @@ pub struct App {
     /// The song version playing in place of the current music video, or the music video
     /// playing in place of the current song.
     playing_as: Option<PlayingAs>,
+    /// The play (its generation) whose music video is still being looked up as a song:
+    /// whether a song version or the video plays isn't known yet.
+    song_lookup: Option<u64>,
     /// The Song/Video switch's choice for the current play, apart from the "Show music
     /// videos" setting. A new play starts from the setting again.
     video_choice: Option<VideoChoice>,
@@ -837,6 +846,14 @@ pub struct App {
     /// When speakers were last wanted here (the "Play on" menu up, or the setting turned on):
     /// with the music playing on this computer, looking for them stops a while after.
     speakers_wanted: Option<std::time::Instant>,
+    /// The two devices the switch shortcut jumps between (Settings > Playback pins them; the
+    /// shortcut is unset until it's picked). Sound cards alone, never the same one twice, and
+    /// these belong to this computer like the picked device does.
+    pinned_a: Option<Pin>,
+    pinned_b: Option<Pin>,
+    /// The sound cards the pin pickers offer, listed when one opens. Kept apart from
+    /// `output_devices`, which is listed around the device playing.
+    pin_devices: Vec<crate::audio::OutputDevice>,
     /// The language picked in Settings (`None`: the system's), saved; this run shows
     /// [`crate::i18n::current`] until the next start.
     language: Option<String>,
@@ -1013,10 +1030,10 @@ pub struct App {
     lyric_edits: lyrics_ask::LyricEdits,
     /// Romanization/translation for one source's lines: (video ID, source key, language, extras).
     lyrics_extras: Option<(String, String, String, crate::translate::Extras)>,
-    /// The extras last asked for, so each is requested once.
-    extras_asked: Option<(String, String, String)>,
-    /// Bumped when the shown lyrics change under an ask still on its way (a custom pick, a
-    /// reset), so an answer about the lyrics that were shown before is dropped.
+    /// Which extras are in hand or not needed for the shown lyrics, so each is requested once.
+    extras_asked: Option<playback::ExtrasAsked>,
+    /// Bumped by every extras request, and when the shown lyrics change under one still on
+    /// its way (a custom pick, a reset), so only the latest request's answer is shown.
     lyrics_extras_gen: u64,
     /// When the playing song's lyrics are asked for (`ask_lyrics`).
     lyrics_ask: lyrics_ask::LyricsAsk,
@@ -1176,6 +1193,23 @@ pub struct App {
 /// Longest crossfade offered, in seconds.
 pub(super) const CROSSFADE_MAX: u32 = 12;
 
+/// A pinned device: where it plays, and its name as it was picked.
+pub(super) type Pin = (crate::destination::Destination, String);
+
+/// A pinned device from its saved keys: where it plays and its name together, an empty
+/// id meaning nothing pinned.
+fn pinned(id: Option<String>, name: Option<String>) -> Option<Pin> {
+    let id = id.filter(|i| !i.is_empty())?;
+    Some((crate::destination::Destination::parse(&id), name.unwrap_or_default()))
+}
+
+/// The two pins as saved, the second let go when it's the first again: switching between
+/// them would go nowhere, and its picker doesn't offer the other pin's device.
+fn distinct_pins(a: Option<Pin>, b: Option<Pin>) -> (Option<Pin>, Option<Pin>) {
+    let b = b.filter(|b| a.as_ref().is_none_or(|a| a.0 != b.0));
+    (a, b)
+}
+
 /// The equalizer's bands as saved: ten comma-separated dB values.
 fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
     let mut out = [0.0; 10];
@@ -1264,6 +1298,9 @@ impl App {
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
         backend.set_backup_stream(backup_stream);
+        let audio_cache = get("audio_cache").is_some_and(|v| v == "1");
+        let audio_cache_gb = get("audio_cache_gb").and_then(|v| v.parse().ok()).filter(|g| crate::audio_cache::CAPS_GB.contains(g)).unwrap_or(crate::audio_cache::DEFAULT_GB);
+        backend.set_audio_cache(if audio_cache { crate::audio_cache::cap_bytes(audio_cache_gb) } else { 0 });
         let hide_explicit = get("hide_explicit").is_some_and(|v| v == "1");
         crate::listenbrainz::init(backend.data_dir());
         let restricted_mode = get("restricted_mode").is_some_and(|v| v == "1");
@@ -1292,6 +1329,7 @@ impl App {
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
         };
         let hotkeys = hotkeys::State::new(backend.data_dir());
+        let (pinned_a, pinned_b) = distinct_pins(pinned(get("pinned_a"), get("pinned_a_name")), pinned(get("pinned_b"), get("pinned_b_name")));
         let mut app = Self {
             backend,
             audio,
@@ -1392,6 +1430,7 @@ impl App {
             picked_uploads: Default::default(),
             picked_cover: Default::default(),
             settings_file: Default::default(),
+            themes: Default::default(),
             imported: None,
             liked: HashSet::new(),
             download_liked: get("download_liked").is_some_and(|v| v == "1"),
@@ -1437,6 +1476,8 @@ impl App {
             keep_screen_on: get("keep_screen_on").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
             backup_stream,
+            audio_cache,
+            audio_cache_gb,
             local_network: get("local_network").is_some_and(|v| v == "1"),
             backup_prompt: BackupPrompt::default(),
             reveal_backup_setting: false,
@@ -1464,12 +1505,16 @@ impl App {
             restricted_mode,
             locale,
             playing_as: None,
+            song_lookup: None,
             video_choice: None,
             music_videos: Default::default(),
             destination: crate::destination::Destination::parse(&get("output_device").unwrap_or_default()),
             destination_name: get("output_device_name").unwrap_or_default(),
             output_devices: Vec::new(),
             speakers_wanted: None,
+            pinned_a,
+            pinned_b,
+            pin_devices: Vec::new(),
             language,
             updater: None,
             storage: Default::default(),
@@ -2217,6 +2262,12 @@ impl App {
 
     /// Settings › Storage's Clear cache, once asked. An update that's downloading or
     /// waiting to install keeps its files.
+    /// Settings › Storage › Keep played songs on disk, as set now, to the backend; a smaller
+    /// size is trimmed to at once.
+    pub(super) fn apply_audio_cache(&mut self) {
+        self.backend.set_audio_cache(if self.audio_cache { crate::audio_cache::cap_bytes(self.audio_cache_gb) } else { 0 });
+    }
+
     fn clear_cache(&mut self, ctx: &egui::Context) {
         use crate::update::State;
         let keep_updates = self.updater.as_ref().is_some_and(|u| matches!(u.state(), State::Downloading { .. } | State::Ready { .. }));
@@ -2438,6 +2489,7 @@ impl eframe::App for App {
             self.upload_files(files);
         }
         self.settings_file_picked(ctx, frame);
+        self.themes_poll();
         transfer::poll(self, ctx, now);
         let wayland = integrations::is_wayland(frame);
         // Opened again, or a link, before a launch at sign-in has hidden itself: it stays out.
@@ -2678,8 +2730,10 @@ impl eframe::App for App {
         if self.chrome_applied.is_some() && theme::fonts_became_ready() {
             self.chrome_applied = Some(String::new());
         }
-        // With the lyrics look picked from another theme, whose font may be another too.
-        let chrome = format!("{}|{}", look.id, self.lyric_prefs.look.as_deref().unwrap_or_default());
+        // With the lyrics look picked from another theme, whose font may be another too. By
+        // where each is kept, not by id: an installed theme replaced by a newer version of
+        // itself keeps its id, and is another theme to apply.
+        let chrome = format!("{:p}|{:p}", look, self.lyric_prefs.style(look));
         if self.chrome_applied.as_deref() != Some(chrome.as_str()) {
             if self.chrome_applied.is_none() {
                 ctx.add_texture_loader(Arc::new(crate::images::Textures::default()));
@@ -3159,6 +3213,8 @@ impl App {
         storage.set_string("keep_screen_on", b(self.keep_screen_on));
         storage.set_string("high_quality", b(self.high_quality));
         storage.set_string("backup_stream", b(self.backup_stream));
+        storage.set_string("audio_cache", b(self.audio_cache));
+        storage.set_string("audio_cache_gb", self.audio_cache_gb.to_string());
         storage.set_string("local_network", b(self.local_network));
         storage.set_string("play_songs", b(self.play_songs));
         storage.set_string("show_video", b(self.show_video));
@@ -3189,6 +3245,12 @@ impl App {
         storage.set_string("download_opus_only", b(crate::downloads::opus_only()));
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
+        let (pa, pa_name) = self.pinned_a.clone().unzip();
+        storage.set_string("pinned_a", pa.map(|d| d.key()).unwrap_or_default());
+        storage.set_string("pinned_a_name", pa_name.unwrap_or_default());
+        let (pb, pb_name) = self.pinned_b.clone().unzip();
+        storage.set_string("pinned_b", pb.map(|d| d.key()).unwrap_or_default());
+        storage.set_string("pinned_b_name", pb_name.unwrap_or_default());
         storage.set_string("language", self.language.clone().unwrap_or_default());
         storage.set_string("auto_update", b(self.auto_update));
         storage.set_string("update_channel", if self.update_nightly { "nightly" } else { "stable" }.to_owned());
@@ -4043,4 +4105,25 @@ mod focus_mini_tests {
 /// sheet under it. A layer that isn't an `Area` needs telling where it is, every frame.
 fn bar_layer_state(ctx: &egui::Context, layer: egui::LayerId, rect: egui::Rect) {
     ctx.memory_mut(|m| m.areas_mut().set_state(layer, egui::AreaState { pivot_pos: Some(rect.min), size: Some(rect.size()), interactable: true, ..Default::default() }));
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::{distinct_pins, pinned};
+    use crate::destination::Destination;
+
+    #[test]
+    fn the_same_card_saved_in_both_pins_keeps_only_the_first() {
+        let a = pinned(Some("wasapi:a".into()), Some("Desk".into()));
+        let b = pinned(Some("wasapi:b".into()), Some("Headset".into()));
+        assert_eq!(distinct_pins(a.clone(), b.clone()), (a.clone(), b.clone()));
+        // Saved twice, even under another name: the second goes.
+        let again = pinned(Some("wasapi:a".into()), Some("Desk (2)".into()));
+        assert_eq!(distinct_pins(a.clone(), again.clone()), (a.clone(), None));
+        assert_eq!(distinct_pins(None, again.clone()), (None, again));
+        assert_eq!(distinct_pins(a.clone(), None), (a, None));
+        // An empty id is nothing pinned.
+        assert_eq!(pinned(Some(String::new()), Some("Desk".into())), None);
+        assert_eq!(pinned(Some("wasapi:a".into()), None), Some((Destination::Local(Some("wasapi:a".into())), String::new())));
+    }
 }

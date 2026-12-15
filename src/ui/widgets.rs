@@ -199,7 +199,8 @@ fn wrap_rows(text: &str, width: f32, rows: usize, measure: impl Fn(&str) -> f32)
 /// language. (egui's label would lay its words out left to right.)
 pub fn note(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32) -> Response {
     if !crate::bidi::has_rtl(text) {
-        return ui.label(egui::RichText::new(text).font(font).color(color));
+        // Wrapped in a horizontal row too, where egui would let it run past the edge.
+        return ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).wrap());
     }
     let w = ui.available_width();
     let g = galley_wrapped_based(ui, text, font, color, w, usize::MAX, ui_base());
@@ -1145,7 +1146,7 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
         let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
         let rest_a = egui::lerp(cl.play_alpha..=cl.play_hover_alpha.unwrap_or(cl.play_alpha), ph) * h;
-        let back = crate::preset::hex(&cl.play_color).map_or(theme::shade(rest_a), |c| theme::with_alpha(c, rest_a));
+        let back = crate::preset::colour_or(&cl.play_color, accent).map_or(theme::shade(rest_a), |c| theme::with_alpha(c, rest_a));
         let back = if cl.play_hover_accent { theme::lerp_color(back, accent, ph) } else { back };
         if let Some(g) = look.glass.card_play {
             crate::shader::frost(ui.painter(), Rect::from_center_size(center, prect.size() + Vec2::splat(4.0 * ph)), crate::shader::Frost { look: g, radius: 999.0, opacity: h, fade: 0.0 });
@@ -1157,7 +1158,7 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
         if cl.play_ring > 0.0 {
             ui.painter().circle_stroke(center, play_r - 0.5, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, cl.play_ring * h)));
         }
-        let glyph_c = crate::preset::hex(&cl.play_glyph_color).unwrap_or(Color32::WHITE);
+        let glyph_c = crate::preset::colour_or(&cl.play_glyph_color, accent).unwrap_or(Color32::WHITE);
         play_pause_glyph(ui, center, cl.play_glyph_px * (1.0 + (cl.play_hover_scale - 1.0) * ph), theme::with_alpha(glyph_c, h), playing);
         play_hit = p.clicked();
     }
@@ -1702,7 +1703,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, liked: bool, acts: &mut Vec<Act
 
 /// The album Go to album opens for `t`: its own, or the one `card` (a song card's) names.
 /// Neither, and the menu has no Go to album.
-fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
+pub(super) fn go_to_album(t: &Track, card: Option<&str>) -> Option<String> {
     t.album.as_ref().and_then(|a| a.id.clone()).or_else(|| card.map(str::to_owned))
 }
 
@@ -1967,6 +1968,11 @@ fn row_columns(x: f32, avail: f32, show_album: bool, plays_col: bool, artist_col
     RowColumns { title_w, artist_x: None, album_x, plays_x }
 }
 
+/// The plays column's text, cut short before the heart and the length at `text_right`: a
+/// long count ("986 млн прослушиваний") ran under the heart (#1034).
+fn plays_galley(ui: &Ui, plays: &str, px: f32, text_right: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    galley(ui, plays, theme::regular(13.5), color, (text_right - px - 8.0).max(0.0))
+}
 
 /// A song row's height with the space to the next.
 pub fn row_height(ui: &Ui) -> f32 {
@@ -2267,7 +2273,10 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         artist_text(ui, pos2(ax, cy - 8.0), &t.artist_line(), &t.artists, video_id, theme::regular(13.0), dim, room, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
-        ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), dim);
+        let g = plays_galley(ui, p, px, text_right, dim);
+        let pr = Rect::from_min_size(pos2(px, cy - g.size().y / 2.0), g.size());
+        ui.painter().galley(pr.min, g.clone(), dim);
+        tip_if_elided(ui, pr, &g, p);
     }
     if let (Some(ax), Some(album)) = (album_x, &t.album) {
         let w = plays_x.unwrap_or(text_right) - ax - 10.0;
@@ -3488,6 +3497,39 @@ mod shelf_touch_tests {
         }
         assert_eq!(p.arrows, (false, true));
     }
+
+    #[test]
+    fn vertical_macos_trackpad_scroll_over_a_shelf_leaves_the_shelf_still() {
+        let mut p = Page::new(false);
+        let mut glide = super::super::wheel::Glide::macos();
+        let over = p.on(0, 300.0);
+        p.frame(vec![Event::PointerMoved(over)]);
+        let wheel = |x, y, phase, source| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(x, y),
+            phase,
+            modifiers: Modifiers::NONE,
+            source,
+        };
+        let seq = [
+            wheel(-1.5, -18.0, TouchPhase::Start, egui::MouseWheelSource::Trackpad),
+            wheel(-3.0, -28.0, TouchPhase::Move, egui::MouseWheelSource::Trackpad),
+            wheel(-3.0, -28.0, TouchPhase::Move, egui::MouseWheelSource::Trackpad),
+            wheel(0.0, 0.0, TouchPhase::End, egui::MouseWheelSource::Trackpad),
+            wheel(-6.0, -5.0, TouchPhase::Start, egui::MouseWheelSource::Momentum),
+            wheel(-4.0, -3.0, TouchPhase::Move, egui::MouseWheelSource::Momentum),
+            wheel(0.0, 0.0, TouchPhase::End, egui::MouseWheelSource::Momentum),
+        ];
+        for ev in seq {
+            let mut events = vec![ev];
+            glide.filter(&mut events, p.time, 1.0 / 60.0, 600.0);
+            p.frame(events);
+        }
+        p.idle(2);
+        let seen = p.seen();
+        assert!(seen.page > 40.0, "the page didn't scroll vertically: {seen:?}");
+        assert_eq!(seen.shelf, [0.0, 0.0], "the shelf captured horizontal scroll: {seen:?}");
+    }
 }
 
 #[cfg(test)]
@@ -4122,7 +4164,7 @@ mod double_click_tests {
 mod artist_column_tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
-    use super::{RowColumns, RowOpts, row_columns, track_row};
+    use super::{RowColumns, RowOpts, plays_galley, row_columns, track_row};
     use crate::model::{Link, Target, Track};
     use crate::ui::Action;
 
@@ -4162,6 +4204,34 @@ mod artist_column_tests {
             }
             // The plays column lines up with rows without the artist column.
             assert_eq!(c.plays_x, row_columns(x, avail, show_album, plays_col, false).plays_x);
+        }
+    }
+
+    #[test]
+    fn a_long_play_count_stops_before_the_heart() {
+        let ctx = egui::Context::default();
+        // A row's text starts after its cover; the heart's slot starts at `text_right`.
+        let x = 100.0;
+        for plays in ["986M прослушиваний", "986 млн прослушиваний", "7,1 млрд прослушиваний", "986 مليون استماعاً"] {
+            for avail in [530.0, 600.0, 700.0, 900.0] {
+                for artist_col in [false, true] {
+                    let text_right = x + avail;
+                    let px = row_columns(x, avail, true, true, artist_col).plays_x.expect("a plays column");
+                    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                        // Before, the whole count was drawn, past the heart on rows this narrow.
+                        let whole = ui.painter().layout_no_wrap(plays.to_owned(), crate::theme::regular(13.5), egui::Color32::WHITE);
+                        if avail <= 600.0 && plays.starts_with("986 млн") {
+                            assert!(px + whole.size().x > text_right, "{plays:?} at {avail}: the count would have fit anyway");
+                        }
+                        let g = plays_galley(ui, plays, px, text_right, egui::Color32::WHITE);
+                        assert!(px + g.size().x <= text_right - 8.0 + 0.5, "{plays:?} at {avail}, artist column {artist_col}: ends at {} past {}", px + g.size().x, text_right - 8.0);
+                        // A short one is shown whole.
+                        let short = plays_galley(ui, "1M", px, text_right, egui::Color32::WHITE);
+                        assert!(!super::is_elided(&short, "1M"));
+                    });
+                    output.textures_delta.clear();
+                }
+            }
         }
     }
 
