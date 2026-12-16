@@ -237,7 +237,7 @@ fn offline(app: &mut App, ui: &mut Ui) {
 
 /// A page's main Play button. Shows Pause while this page's album / playlist / artist
 /// is playing, and toggles instead of restarting when it's already loaded.
-fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Track], find: &ListFind, page: &Page) {
+fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, start: impl FnOnce() -> Option<Action>) {
     let active = widgets::active_state(ui, target);
     let (label, glyph) = if active == Some(true) { (crate::tr!("ui-pause"), icon::PAUSE) } else { (crate::tr!("ui-play"), icon::PLAY) };
     // Under the button, placed once the button has said where it is.
@@ -251,8 +251,8 @@ fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Tra
     if resp.clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
-        } else if !tracks.is_empty() {
-            acts.push(play_all(find, page, tracks));
+        } else if let Some(action) = start() {
+            acts.push(action);
         }
     }
 }
@@ -1485,6 +1485,13 @@ fn top_result(ui: &mut Ui, c: &Card, liked: bool, pick: bool, acts: &mut Vec<Act
         let pc = rect.right_bottom() + vec2(-44.0, -44.0 + 6.0 * (1.0 - h));
         let pr = Rect::from_center_size(pc, Vec2::splat(52.0));
         let active = widgets::active_state(ui, &c.target);
+        // A song's: Alt held over it plays a bit of its hook (hook_preview), bars on its cover.
+        if let Target::Song(t) = &c.target
+            && super::hook_preview::row(ui, t, widgets::pointer_on(&resp) && active.is_none())
+        {
+            ui.painter().rect_filled(img, theme::card_radius(), theme::shade(0.45));
+            widgets::equalizer(ui, img.shrink(32.0), ui.input(|i| i.time), true, Color32::WHITE);
+        }
         let playing = active == Some(true);
         let label = if playing { tr!("player-pause-item", title = c.title.as_str()) } else { tr!("player-play-item", title = c.title.as_str()) };
         let p = named(ui.interact(pr, resp.id.with("play"), Sense::click()), &label).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1668,7 +1675,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 ui.allocate_ui_with_layout(vec2(width, 38.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                     let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
-                    play_pill(ui, acts, &target, tracks, find, page);
+                    play_pill(ui, acts, &target, || (!tracks.is_empty()).then(|| play_all(find, page, tracks)));
                     // Played partway and left for something else: on from the song it got
                     // to. Not from its first, which is Play's.
                     if !is_album
@@ -1876,8 +1883,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let subscribing = app.subscriptions.busy();
     let acts = &mut app.actions;
     let drag = &mut app.row_drag;
-    let top: Vec<Track> = a.top.iter().filter(|t| rows.shows(t)).cloned().collect();
-    let top = &top;
+    let top: Vec<&Track> = a.top.iter().filter(|t| rows.shows(t)).collect();
     // Videos stand in for Top songs on a channel with none shown (a user channel, a cover
     // artist), whose page would be empty without them; an artist's page has its songs.
     let videos: Vec<&Card> = if top.is_empty() {
@@ -1885,14 +1891,12 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     } else {
         Vec::new()
     };
-    let header_tracks: Vec<Track> = if !top.is_empty() {
-        top.clone()
-    } else {
-        videos.iter().filter_map(|c| match &c.target {
-            Target::Song(t) => Some(t.clone()),
-            _ => None,
-        }).collect()
-    };
+    // Only a click needs an owned queue. Radio just needs the first playable song.
+    let songs = || top.iter().copied().chain(videos.iter().filter_map(|c| match &c.target {
+        Target::Song(t) => Some(t),
+        _ => None,
+    }));
+    let queue = || songs().cloned().collect::<Vec<_>>();
     // An artist of your uploads: all your songs by them, as on the website.
     let uploaded = crate::ytm::uploaded(id);
     // Hero banner fading into the page.
@@ -1939,11 +1943,14 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.add_space(18.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        play_pill(ui, acts, &Target::Artist(id.to_owned()), &header_tracks, &app.find, &app.page);
-        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && !header_tracks.is_empty() {
-            acts.push(Action::Shuffle(header_tracks.clone()));
+        let first = songs().next();
+        play_pill(ui, acts, &Target::Artist(id.to_owned()), || {
+            first.map(|_| Action::Play(queue(), 0))
+        });
+        if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && first.is_some() {
+            acts.push(Action::Shuffle(queue()));
         }
-        if let Some(first) = header_tracks.first()
+        if let Some(first) = first
             && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
                 acts.push(radio(first, &a.mix));
             }
@@ -1981,7 +1988,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         let o = RowOpts { plays_col: false, ..rows.opts(&app.liked, t, None, true) };
                         let resp = track_row(ui, t, &o, acts);
                         if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                            acts.push(rows.play(Action::Play(top.clone(), i)));
+                            acts.push(rows.play(Action::Play(queue(), i)));
                         }
                     });
                 }
@@ -1994,7 +2001,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 let o = RowOpts { plays_col, ..rows.opts(&app.liked, t, None, true) };
                 let resp = track_row(ui, t, &o, acts);
                 if widgets::row_activated(ui, &resp, rows.transfer_pick) {
-                    acts.push(rows.play(Action::Play(top.clone(), i)));
+                    acts.push(rows.play(Action::Play(queue(), i)));
                 }
             });
         }
@@ -3410,9 +3417,12 @@ fn settings_downloads(app: &mut App, ui: &mut Ui) {
         let label = |f: FileFormat| match f {
             FileFormat::Aac => tr!("settings-file-format-aac"),
             FileFormat::Opus => tr!("settings-file-format-opus"),
+            FileFormat::Mp3 => tr!("settings-file-format-mp3"),
         };
         let now = crate::downloads::format();
-        setting_row(ui, tr!("settings-file-format"), Some(tr!("settings-file-format-desc")), |ui| {
+        // MP3 isn't YouTube's own: what that costs is said once it's picked.
+        let desc = if now == FileFormat::Mp3 { tr!("settings-file-format-mp3-desc") } else { tr!("settings-file-format-desc") };
+        setting_row(ui, tr!("settings-file-format"), Some(desc), |ui| {
             let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 160.0);
@@ -3964,20 +3974,36 @@ fn settings_language(app: &mut App, ui: &mut Ui) {
     });
 }
 
+struct LyricsLanguage {
+    code: &'static str,
+    name: String,
+    folded: String,
+}
+
+impl LyricsLanguage {
+    fn new(code: &'static str, name: String) -> Self {
+        Self { code, folded: super::find::fold(&name), name }
+    }
+
+    fn matches(&self, filter: &str) -> bool {
+        self.code.starts_with(filter) || self.folded.contains(filter)
+    }
+}
+
 /// Keep the menu open for several picks. The interface language changes only on restart.
 fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_prefs::Prefs) {
-    static LANGUAGES: std::sync::OnceLock<Vec<(&str, String)>> = std::sync::OnceLock::new();
+    static LANGUAGES: std::sync::OnceLock<Vec<LyricsLanguage>> = std::sync::OnceLock::new();
     let languages = LANGUAGES.get_or_init(|| {
         let mut names: Vec<_> = super::lyric_prefs::source_languages().map(|(code, key)| {
             // The song info picker distinguishes regions, but these choices cover all of them.
             let name = crate::i18n::content_language_name(key);
-            (code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
+            LyricsLanguage::new(code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
         }).collect();
-        names.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        names.sort_by_cached_key(|lang| lang.name.to_lowercase());
         names
     });
     let selected = &mut prefs.skip_translation;
-    let names = languages.iter().filter(|(code, _)| selected.contains(code)).map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let names = languages.iter().filter(|lang| selected.contains(lang.code)).map(|lang| lang.name.as_str()).collect::<Vec<_>>().join(", ");
     let button = dropdown_button(ui, if names.is_empty() { crate::tr!("ui-none") } else { &names }, 210.0, label);
     widgets::menu_popup(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         widgets::menu_body(ui, 260.0);
@@ -3994,19 +4020,19 @@ fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_pre
         if button.clicked() {
             search.request_focus();
         }
-        let filter = query.trim().to_lowercase();
+        let filter = super::find::fold(query.trim());
         dropdown_list(ui, 280.0, |ui| {
             // Otherwise a short result list can flip the popup below the button as you type.
             ui.set_min_height(280.0);
             let mut found = false;
-            for (code, name) in languages {
-                if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !code.starts_with(&filter) {
+            for lang in languages {
+                if !lang.matches(&filter) {
                     continue;
                 }
                 found = true;
-                if option_row(ui, name, selected.contains(code)).clicked() {
-                    if !selected.remove(code) {
-                        selected.insert(code);
+                if option_row(ui, &lang.name, selected.contains(lang.code)).clicked() {
+                    if !selected.remove(lang.code) {
+                        selected.insert(lang.code);
                     }
                     query.clear();
                     search.request_focus();
@@ -4951,8 +4977,19 @@ fn icon_preview(ui: &mut Ui, v: &crate::appicon::Variant) {
 /// Paint `v` into `rect`, from the ICO entry that fits its size in physical pixels.
 fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
     let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
-    let png = v.png(px);
-    egui::Image::from_bytes(format!("bytes://app-icon/{}-{}.png", v.id, png.len()), png).paint_at(ui, rect);
+    // A texture per entry, not per size asked for: zooming mostly lands on the same entry.
+    let w = v.entry_width(px);
+    let key = egui::Id::unique(("app-icon", v.id, w));
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(key)).or_else(|| {
+        let img = v.pixels(px)?;
+        let image = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img);
+        let tex = ui.ctx().load_texture(format!("app-icon-{}-{w}", v.id), image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+        Some(tex)
+    });
+    if let Some(tex) = tex {
+        ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
 }
 
 /// A font setting: its default, a bundled face, or one installed on this PC.
@@ -6112,6 +6149,18 @@ fn theme_card_of(ui: &mut Ui, card: ThemeCard, w: f32, selected: bool, accent: C
 #[cfg(test)]
 mod settings_search_tests {
     use super::*;
+
+    #[test]
+    fn lyrics_language_search_ignores_accents_and_accepts_codes() {
+        let ro = LyricsLanguage::new("ro", "Română".into());
+        let de = LyricsLanguage::new("de", "Germană".into());
+        assert!(ro.matches("romana"));
+        assert!(ro.matches(&super::super::find::fold("MÂNĂ")));
+        assert!(de.matches("germana"));
+        assert!(de.matches("de"));
+        assert!(de.matches(""));
+        assert!(!de.matches("romana"));
+    }
 
     fn words(q: &str) -> Vec<String> {
         q.to_lowercase().split_whitespace().map(str::to_owned).collect()
