@@ -182,6 +182,26 @@ impl Shared {
 /// 0 = no name (the proxy's own choice).
 static CIRCUIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HTTP: std::sync::RwLock<Option<Shared>> = std::sync::RwLock::new(None);
+/// Requests go out over IPv4 only, once Google's bot check has turned an IPv6 address away
+/// ([`prefer_ipv4`]).
+static IPV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Go out over IPv4 from now on (for this run), after YouTube asked an IPv6 address to
+/// prove it isn't a bot. Over IPv6 each computer has an address of its own, which Google
+/// can flag alone, while over IPv4 the home's devices share the router's, which it
+/// rarely does: a phone on the same Wi-Fi plays while the computer is refused. It's
+/// yt-dlp's `--force-ipv4` for this very error. True when it just switched, and the
+/// request is worth making again: not when it had already, nor through a proxy, whose
+/// own address is the one Google sees.
+pub fn prefer_ipv4() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if active().resolve().is_some() || IPV4.swap(true, Relaxed) {
+        return false;
+    }
+    log::info!("network: Google's bot check; going over IPv4 from now on");
+    *HTTP.write().unwrap() = Some(Shared::new(circuit()));
+    true
+}
 
 /// Which exit is in use: it changes with each switch (`new_circuit`).
 pub fn circuit() -> u32 {
@@ -254,6 +274,8 @@ fn redirects() -> reqwest::redirect::Policy {
 
 /// `via`: the proxy the active setting resolved to.
 fn build_for(n: u32, via: Option<url::Url>) -> reqwest::Client {
+    // Bound to IPv4, connections only go to a server's IPv4 addresses (`prefer_ipv4`).
+    let v4 = via.is_none() && IPV4.load(std::sync::atomic::Ordering::Relaxed);
     let apply = |via| apply_via(reqwest::Client::builder(), active(), via);
     let b = match (n, via) {
         (1.., Some(plain)) => {
@@ -264,6 +286,7 @@ fn build_for(n: u32, via: Option<url::Url>) -> reqwest::Client {
         }
         (_, via) => apply(via),
     };
+    let b = if v4 { b.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)) } else { b };
     waits(b)
         .redirect(redirects())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36")

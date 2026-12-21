@@ -4323,9 +4323,17 @@ impl Backend {
 
     async fn visionos_hls(&self, video_id: &str) -> anyhow::Result<innertube::HlsStream> {
         let vd = self.api.visitor_data(false).await?;
-        match innertube::hls_audio(&self.http(), video_id, &vd).await {
+        let mut result = innertube::hls_audio(&self.http(), video_id, &vd).await;
+        if let Err(e) = &result
+            && bot_check(e)
+            && crate::proxy::prefer_ipv4()
+        {
+            log::info!("visionOS player (HLS): {e:#}; asking again over IPv4");
+            result = innertube::hls_audio(&self.http(), video_id, &vd).await;
+        }
+        match result {
             Ok(s) => Ok(s),
-            Err(e) if !fresh_visitor_may_help(&e) => Err(e),
+            Err(e) if !fresh_visitor_may_help(&e) || !fresh_visitor_due(&e) => Err(e),
             Err(e) => {
                 log::info!("visionOS player (HLS): {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
@@ -4336,9 +4344,19 @@ impl Backend {
 
     async fn visionos_stream(&self, video_id: &str, want: Want) -> anyhow::Result<innertube::Stream> {
         let vd = self.api.visitor_data(false).await?;
-        match innertube::audio_stream(&self.http(), video_id, &vd, want).await {
+        let mut result = innertube::audio_stream(&self.http(), video_id, &vd, want).await;
+        // The bot check over IPv6 is often about this computer's own address: over IPv4,
+        // the router's, with the same visitor ID (see `proxy::prefer_ipv4`).
+        if let Err(e) = &result
+            && bot_check(e)
+            && crate::proxy::prefer_ipv4()
+        {
+            log::info!("visionOS player: {e:#}; asking again over IPv4");
+            result = innertube::audio_stream(&self.http(), video_id, &vd, want).await;
+        }
+        match result {
             Ok(s) => Ok(s),
-            Err(e) if !fresh_visitor_may_help(&e) => Err(e),
+            Err(e) if !fresh_visitor_may_help(&e) || !fresh_visitor_due(&e) => Err(e),
             Err(e) => {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
@@ -5582,6 +5600,26 @@ fn fresh_visitor_may_help(e: &anyhow::Error) -> bool {
     !needs_account(e) || bot_check(e)
 }
 
+/// How often a bot check may get a fresh visitor ID. One for every refused song (several
+/// a minute, as songs are skipped) is the churn of IDs from one address that looks like a
+/// bot itself; once in a while is enough to get past an ID that was flagged.
+const FRESH_VISITOR_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Whether `e` may be asked again with a fresh visitor ID now: always for other errors;
+/// for the bot check, once per [`FRESH_VISITOR_EVERY`] (the call takes that turn).
+fn fresh_visitor_due(e: &anyhow::Error) -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if !bot_check(e) {
+        return true;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let due = last.is_none_or(|at| at.elapsed() >= FRESH_VISITOR_EVERY);
+    if due {
+        *last = Some(std::time::Instant::now());
+    }
+    due
+}
+
 fn bot_check(e: &anyhow::Error) -> bool {
     e.downcast_ref::<innertube::Refused>().is_some_and(|r| {
         r.status == "LOGIN_REQUIRED" && r.reason.to_ascii_lowercase().contains("not a bot")
@@ -6178,6 +6216,11 @@ mod resolve_tests {
         assert!(fresh_visitor_may_help(&refused("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot")));
         assert!(!fresh_visitor_may_help(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(fresh_visitor_may_help(&refused("ERROR", "This video is not available")));
+        // A fresh visitor ID for the bot check once in a while, not for every song.
+        let bot = refused("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot");
+        assert!(fresh_visitor_due(&bot));
+        assert!(!fresh_visitor_due(&bot));
+        assert!(fresh_visitor_due(&refused("ERROR", "This video is not available")));
         assert!(!needs_account(&refused("ERROR", "This video is not available")));
         // Blocked where the user is: the signed-in player gets a try too (#373).
         let region = refused("UNPLAYABLE", "The uploader has not made this video available in your country");
