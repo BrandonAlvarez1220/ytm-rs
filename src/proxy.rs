@@ -442,7 +442,12 @@ impl Ways {
         Way { ways: self, shared, moves }
     }
 
-    /// As where the system goes over IPv6 by itself.
+    #[cfg(test)]
+    pub fn servers(&self) -> &[SocketAddr] {
+        &self.servers
+    }
+
+    /// Out as the system connects from the start, not over IPv4 alone as a test's ways are.
     #[cfg(test)]
     pub fn go_by_system(&'static self) {
         *self.http.write().unwrap() = Some(Shared::reaching(circuit(), Some(OneFamily::new(self, true, false))));

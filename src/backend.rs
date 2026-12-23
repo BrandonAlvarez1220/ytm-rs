@@ -7151,6 +7151,14 @@ mod resolve_tests {
             Some(Self { ways: crate::proxy::Ways::to(vec![at4, at6]), v4, v6, v6_up })
         }
 
+        /// Where the system prefers IPv6, as it does with an address there of its own.
+        async fn by_system(v4: &[&'static str], v6: &[&'static str]) -> Option<Self> {
+            let yt = Self::new(v4, v6).await?;
+            let ways = crate::proxy::Ways::to(yt.ways.servers().iter().rev().copied().collect());
+            ways.go_by_system();
+            Some(Self { ways, ..yt })
+        }
+
         /// What the player's answer for a song came over.
         async fn play(&self) -> anyhow::Result<Over> {
             ask_visionos(self.ways, true, |http, _| player(http)).await
@@ -7198,11 +7206,10 @@ mod resolve_tests {
     #[tokio::test]
     async fn the_app_switches_to_ipv4_where_only_that_is_answered() {
         for refusal in [BOT_CHECK, REFUSED] {
-            let Some(yt) = Youtube::new(&[PLAYS], &[refusal]).await else {
+            let Some(yt) = Youtube::by_system(&[PLAYS], &[refusal]).await else {
                 assert!(std::env::var_os("CI").is_none(), "no IPv6 here, so nothing was checked");
                 return;
             };
-            yt.ways.go_by_system();
             assert_eq!((yt.play().await.unwrap(), yt.asked()), (Over::V4, (1, 1)), "{refusal}");
             // From then on straight away, until IPv4 is refused in its turn.
             assert_eq!((yt.play().await.unwrap(), yt.asked()), (Over::V4, (1, 0)));
@@ -7211,14 +7218,12 @@ mod resolve_tests {
             assert_eq!((yt.play().await.unwrap(), yt.asked()), (Over::V6, (1, 1)));
         }
         // Refused over both: the first answer is the one told, and nothing is switched.
-        let Some(yt) = Youtube::new(&[REFUSED, PLAYS], &[BOT_CHECK, PLAYS]).await else { return };
-        yt.ways.go_by_system();
+        let Some(yt) = Youtube::by_system(&[REFUSED, PLAYS], &[BOT_CHECK, PLAYS]).await else { return };
         assert!(bot_check(&yt.play().await.unwrap_err()));
         assert_eq!(yt.asked(), (1, 1));
         assert_eq!((yt.play().await.unwrap(), yt.asked()), (Over::V6, (0, 1)));
         // What plays over IPv6 stays there.
-        let Some(yt) = Youtube::new(&[PLAYS], &[PLAYS]).await else { return };
-        yt.ways.go_by_system();
+        let Some(yt) = Youtube::by_system(&[PLAYS], &[PLAYS]).await else { return };
         assert_eq!((yt.play().await.unwrap(), yt.asked()), (Over::V6, (0, 1)));
     }
 
